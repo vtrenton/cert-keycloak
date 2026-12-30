@@ -1,0 +1,93 @@
+# https://keycloak.cert.trentonvanderwert.com. external-dns creates the record
+# from the HTTPRoute.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: keycloak
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  secretName: keycloak-tls
+  dnsNames:
+    - keycloak.cert.trentonvanderwert.com
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: keycloak
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  gatewayClassName: envoy
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: keycloak.cert.trentonvanderwert.com
+      tls:
+        certificateRefs:
+          - name: keycloak-tls
+---
+# Envoy appends to X-Forwarded-For, so drop what visitors send. Otherwise they
+# could fake their address in Keycloak's logs.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: keycloak
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: keycloak
+  headers:
+    earlyRequestHeaders:
+      remove:
+        - Forwarded
+        - X-Forwarded-For
+        - X-Forwarded-Host
+        - X-Forwarded-Port
+        - X-Forwarded-Prefix
+---
+# Only what sign-in needs. /admin, metrics and health aren't public.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: keycloak
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  parentRefs:
+    - name: keycloak
+  hostnames:
+    - keycloak.cert.trentonvanderwert.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /realms/
+        - path:
+            type: PathPrefix
+            value: /resources/
+      backendRefs:
+        - name: keycloak-service
+          port: 8080
+    - matches:
+        - path:
+            type: Exact
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /realms/cert/account/
+            statusCode: 302

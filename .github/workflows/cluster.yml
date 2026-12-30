@@ -1,0 +1,117 @@
+# The cert-keycloak cluster (cluster/). Everything inside it is deployed by Argo CD.
+name: cluster
+
+# MANUAL ONLY for now, like cert-infra: the cluster is applied locally.
+#   apply       create or update the cluster. This is also "switch on".
+#   switch-off  remove Keycloak and destroy the cluster. Its data is in Postgres
+#               on cert-cnpg and stays.
+# Both need your approval on the production environment, and run from master only.
+# When CI takes over, add:
+#   pull_request:
+#     paths: ["cluster/**", ".github/workflows/cluster.yml"]
+#   push:
+#     branches: [master]
+#     paths: ["cluster/**", ".github/workflows/cluster.yml"]
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [apply, switch-off]
+        default: apply
+
+permissions: {}
+
+concurrency:
+  group: cluster
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TOFU_VERSION: 1.13.11
+
+defaults:
+  run:
+    working-directory: cluster
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::321051512565:role/cert-keycloak-ci-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - run: tofu init -input=false
+      - id: plan
+        run: |
+          set -o pipefail
+          tofu plan -input=false -no-color -lock-timeout=5m 2>&1 | tee plan.txt
+      - name: Comment plan on the PR
+        if: always() && steps.plan.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          {
+            echo "### cert-keycloak cluster plan: ${OUTCOME}"
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+          } > comment.md
+          gh pr comment "$PR" --body-file comment.md
+
+  apply:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+          tofu_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::321051512565:role/cert-keycloak-ci-apply
+          aws-region: ${{ env.AWS_REGION }}
+      - run: tofu init -input=false
+      - name: Apply
+        if: inputs.action != 'switch-off'
+        run: tofu apply -input=false -no-color -auto-approve -lock-timeout=5m
+      # Waits until Argo has removed Keycloak and its Gateway.
+      - name: Switch off, remove the workloads
+        if: inputs.action == 'switch-off'
+        run: tofu apply -input=false -no-color -auto-approve -lock-timeout=5m -var argo_managed=false
+      # The load balancer goes a little later. Once the cluster is gone nothing
+      # would delete it.
+      - name: Switch off, wait for the load balancer
+        if: inputs.action == 'switch-off'
+        run: |
+          for _ in $(seq 60); do
+            left=$(aws resourcegroupstaggingapi get-resources \
+              --resource-type-filters elasticloadbalancing:loadbalancer \
+              --tag-filters Key=elbv2.k8s.aws/cluster,Values=cert-keycloak \
+              --query 'length(ResourceTagMappingList)' --output text)
+            [ "$left" = 0 ] && exit 0
+            sleep 10
+          done
+          echo "::error::The load balancer still exists after 10 minutes"
+          exit 1
+      - name: Switch off, destroy the cluster
+        if: inputs.action == 'switch-off'
+        run: tofu apply -input=false -no-color -auto-approve -lock-timeout=5m -var argo_managed=false -var enabled=false

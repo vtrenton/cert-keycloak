@@ -1,0 +1,53 @@
+# Keycloak: two instances, all data in Postgres on cert-cnpg.
+apiVersion: k8s.keycloak.org/v2beta1
+kind: Keycloak
+metadata:
+  name: keycloak
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  instances: 2
+
+  db:
+    vendor: postgres
+    host: pg.cnpg.cert.internal
+    database: keycloak
+    usernameSecret:
+      name: postgres
+      key: username
+    passwordSecret:
+      name: postgres
+      key: password
+    # Per instance. The default is 100, which is all Postgres allows in total.
+    poolMaxSize: 15
+  truststores:
+    postgres:
+      secret:
+        name: postgres-ca
+  additionalOptions:
+    # TLS to Postgres, checking its certificate and hostname.
+    - name: db-tls-mode
+      value: verify-server
+    - name: db-tls-trust-store-file
+      value: /opt/keycloak/conf/truststores/secret-postgres-ca/ca.pem
+
+  # The admin console works only through a port-forward: see README.
+  hostname:
+    hostname: https://keycloak.cert.trentonvanderwert.com
+    admin: http://localhost:8080
+
+  # TLS ends at the Gateway, which also sets the X-Forwarded headers.
+  http:
+    httpEnabled: true
+  proxy:
+    headers: xforwarded
+  ingress:
+    enabled: false
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      memory: 1536Mi

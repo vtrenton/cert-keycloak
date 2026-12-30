@@ -1,0 +1,56 @@
+# Realm "cert" with the client Teleport signs in through. This only CREATES the
+# realm: later changes here do nothing, make them in the admin console. Users
+# are added there too, never in this public repo.
+apiVersion: k8s.keycloak.org/v2beta1
+kind: KeycloakRealmImport
+metadata:
+  name: cert
+  namespace: keycloak
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  keycloakCRName: keycloak
+  placeholders:
+    TELEPORT_CLIENT_SECRET:
+      secret:
+        name: teleport-oidc
+        key: client_secret
+  # Small enough to fit next to the running instances.
+  resources:
+    requests:
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  realm:
+    realm: cert
+    enabled: true
+    sslRequired: external
+    registrationAllowed: false
+    bruteForceProtected: true
+    # Teleport maps this group to its roles.
+    groups:
+      - name: teleport-admins
+    clients:
+      - clientId: teleport
+        name: Teleport
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        clientAuthenticatorType: client-secret
+        secret: ${TELEPORT_CLIENT_SECRET}
+        standardFlowEnabled: true
+        implicitFlowEnabled: false
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        redirectUris:
+          - https://teleport.cert.trentonvanderwert.com/v1/webapi/oidc/callback
+        protocolMappers:
+          - name: groups
+            protocol: openid-connect
+            protocolMapper: oidc-group-membership-mapper
+            config:
+              claim.name: groups
+              full.path: "false"
+              id.token.claim: "true"
+              access.token.claim: "true"
+              userinfo.token.claim: "true"
